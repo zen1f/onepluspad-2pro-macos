@@ -315,45 +315,13 @@ static id deviceForPort(io_service_t port)
         }
         uint64_t registryID = 0;
         IORegistryEntryGetRegistryEntryID(port, &registryID);
-        // Turnip's darwin backend opens the accelerator itself, by class (its default is the iOS IOAcceleratorES) with the plugin's type.
-        setenv("TU_DARWIN_SERVICE", "AGXAccelerator", 1);
-        // The runtime's pooled blocks (the board's patches/metal2vulkan/0019): 16 MiB, not the runtime's 64, unless
-        // /private/var/ngpu/debug/block-mib holds another size for a test. Every block is wired guest memory, and at 64 MiB WindowServer
-        // held about 180 MiB of empty blocks, every other client's allocations then failing (45c8294). Upstream's iPadOS board went
-        // back to 64 MiB after 16 MiB blocks hung its render server's GPU context on 3 of 5 app open/close cycles (NativeMetal 8f735a2);
-        // the macOS VM has run at 16 MiB without a hang.
-        {
-            char text[16] = {};
-            if (FILE *file = fopen("/private/var/ngpu/debug/block-mib", "r")) {
-                if (!fgets(text, sizeof text, file)) text[0] = 0;
-                fclose(file);
-            }
-            setenv("METAL2VULKAN_BLOCK_MIB", text[0] ? text : "16", 0);
-        }
-        // A client's cache of freed BOs (Turnip's darwin backend: TU_DARWIN_BO_CACHE_MB, 96 by default, and TU_DARWIN_BO_CACHE_SMALL_MB
-        // for BOs of at most 1 MiB, 16): 16 and 8 MiB in every process but WindowServer, which keeps the defaults, as upstream's plugin
-        // (NativeMetal 52162a4) for all but its render server. Every BO is wired guest memory and each resident client kept its cache full.
-        if (strcmp(getprogname(), "WindowServer")) {
-            setenv("TU_DARWIN_BO_CACHE_MB", "16", 0);
-            setenv("TU_DARWIN_BO_CACHE_SMALL_MB", "8", 0);
-        }
-        // The render server's queue at a high global priority (the board's patches/metal2vulkan/0012, as upstream's plugin does for
-        // backboardd): a Vulkan queue's priority is fixed when the device opens, and the board's Turnip moves the process's ring to it
-        // (patches/mesa/turnip-darwin-queue-priority.patch), so WindowServer's frames do not wait on the GPU behind an app's.
-        if (!strcmp(getprogname(), "WindowServer"))
-            setenv("METAL2VULKAN_QUEUE_PRIORITY", "high", 0);
-        // WindowServer's 4:2:0 YCbCr surface textures (video frames: the lock screen's wallpaper) over their planes alone, which its
-        // shaders read in place (patches/metal2vulkan-macos/0001): no 100 MiB image and staging per 4K texture, and no CPU-converted
-        // copy per pool surface (1.2 GB of the guest's memory at the lock screen, which then had none for the hardware decoder).
-        // WallpaperAerialsExtension draws the login and lock screen's aerial (4480x3088 RGB10_420_2P frames it converts itself),
-        // read as codes in place (patches/metal2vulkan-macos/0002); refused, those screens were a flat colour.
+        // WindowServer's 4:2:0 YCbCr surface textures and WallpaperAerialsExtension's aerials read planes in place.
         if ((!strcmp(getprogname(), "WindowServer") || !strcmp(getprogname(), "WallpaperAerialsExtension")) &&
             access("/private/var/ngpu/debug/no-ycbcr-planes", F_OK) != 0)
-            setenv("METAL2VULKAN_YCBCR_PLANES_ONLY", "1", 0);
-        // The frontend's refusals (a texture it does not make, with the reason) on stderr too, where stderr-log=1 shows them.
-        setenv("NMB_LOG_STDERR", "1", 1);
+            native_bridge_metal_set_ycbcr_planes_only(true);
+        // Echo frontend refusals on stderr too (visible when stderr-log=1).
+        native_bridge_metal_set_log_stderr(true);
         // The display takes plain rows: no Apple framebuffer or IOSurface compression, which this GPU does not write.
-        setenv("CA_DISABLE_FRAMEBUFFER_COMPRESSION", "1", 1);
         CFPreferencesSetAppValue(CFSTR("CAEnableFramebufferCompression"), kCFBooleanFalse, kCFPreferencesCurrentApplication);
         CFPreferencesSetAppValue(CFSTR("CAEnableIOSurfaceCompression"), kCFBooleanFalse, kCFPreferencesCurrentApplication);
         // The system shader cache (NativeMetal SharedShaderCache.h): /Library/GPUBundles/NativeAdrenoMetal.cache, which every sandbox that
@@ -431,6 +399,14 @@ static id deviceForPort(io_service_t port)
             IOObjectRetain(port);
             gAcceleratorPort = port;
             addIOGPUMethods(device);
+            // QuartzCore 26C5035r ca_debug_options[66] (CA_DISABLE_FRAMEBUFFER_COMPRESSION), read by
+            // CA::WindowServer::AppleDisplay::{detachable_layer_impl,compressed_pixel_format} and VirtualDisplay::update_surface.
+            // Open via RTLD_NOLOAD after Turnip is loaded so RTLD_LOCAL QuartzCore closures are reached without mutating environ.
+            if (void *qc = dlopen("/System/Library/Frameworks/QuartzCore.framework/QuartzCore", RTLD_LAZY | RTLD_LOCAL | RTLD_NOLOAD)) {
+                if (auto setOption = reinterpret_cast<void (*)(unsigned, bool)>(dlsym(qc, "CASetDebugOption")))
+                    setOption(66, true);
+                dlclose(qc);
+            }
             if (window) os_log(OS_LOG_DEFAULT, "Adreno Metal: device registered");
             fprintf(stderr, "NativeAdrenoMetal: %s: device %s\n", getprogname(), [[device name] UTF8String]);
         } else

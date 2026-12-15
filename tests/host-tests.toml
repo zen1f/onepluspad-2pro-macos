@@ -2055,3 +2055,55 @@ HOST_TILE_STORE_BOUNDS="$OUT/host_tile_store_bounds.rs" rustc --edition 2021 --t
   tests/metal/test_host_tile_store_bounds.rs -o "$OUT/t"
 "$OUT/t"
 '''
+
+[[test]]
+name = "metal-no-runtime-setenv"
+paths = [
+  "userland/metal/macOS-DroidVM/overlay/metal/NativeAdrenoMetalPlugin.mm",
+  "userland/metal/NativeMetal/NativeBridgeMetalFrontend.h",
+  "userland/metal/NativeMetal/NativeBridgeMetalFrontend.mm",
+  "userland/metal/NativeMetal/SharedShaderCache.h",
+  "userland/turnip/patches/0024-turnip-darwin-tu-debug-file.patch",
+  "userland/turnip/patches/0027-turnip-darwin-tu-debug-boot-arg.patch",
+  "userland/turnip/patches/0054-turnip-darwin-inproc-shader-cache.patch",
+  "tests/metal/test_no_runtime_setenv.cpp",
+]
+run = '''
+! grep -nE '\b(setenv|unsetenv|putenv)\s*\(' \
+  userland/metal/macOS-DroidVM/overlay/metal/NativeAdrenoMetalPlugin.mm \
+  userland/metal/NativeMetal/NativeBridgeMetalFrontend.mm \
+  userland/metal/NativeMetal/SharedShaderCache.h || exit 1
+! grep -nE '^\+.*\b(setenv|unsetenv|putenv)\s*\(' \
+  userland/turnip/patches/0024-turnip-darwin-tu-debug-file.patch \
+  userland/turnip/patches/0027-turnip-darwin-tu-debug-boot-arg.patch \
+  userland/turnip/patches/0054-turnip-darwin-inproc-shader-cache.patch || exit 1
+python3 - userland/turnip/patches/0054-turnip-darwin-inproc-shader-cache.patch "$OUT" << 'PY'
+import sys, pathlib
+patch = pathlib.Path(sys.argv[1]).read_text()
+out = pathlib.Path(sys.argv[2])
+in_os = False
+hunks = []
+cur = []
+for line in patch.splitlines():
+    if line.startswith("diff --git "):
+        if in_os and cur:
+            hunks.append(cur)
+        in_os = line.endswith(" b/src/util/disk_cache_os.c")
+        cur = []
+    elif in_os and line.startswith("@@ "):
+        if cur:
+            hunks.append(cur)
+        cur = []
+    elif in_os and line.startswith("+") and not line.startswith("+++"):
+        cur.append(line[1:])
+if in_os and cur:
+    hunks.append(cur)
+assert len(hunks) == 4, f"expected 4 disk_cache_os.c hunks, got {len(hunks)}"
+(out / "disk_cache_override.inc").write_text("\n".join(hunks[1]) + "\n")
+(out / "disk_cache_dir_hook.inc").write_text("\n".join(hunks[2]) + "\n")
+(out / "disk_cache_enabled_hook.inc").write_text("\n".join(hunks[3]) + "\n")
+PY
+c++ -std=c++17 -Wall -Wextra -Werror -pthread -fsanitize=address,undefined -fno-sanitize-recover=all \
+  -Iuserland/metal/NativeMetal -I"$OUT" tests/metal/test_no_runtime_setenv.cpp -o "$OUT/t"
+"$OUT/t"
+'''

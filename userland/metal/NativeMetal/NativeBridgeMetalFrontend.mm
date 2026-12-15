@@ -579,8 +579,15 @@ static void noteProblem(NSString *what) {
 }
 // A note from the plugin (NativeAdrenoMetalPlugin.mm), for the telemetry's problem lines.
 extern "C" void native_bridge_metal_note(const char *what) {noteProblem([NSString stringWithUTF8String:what]?:@"?");}
-// NMB_LOG_STDERR: also on stderr (a daemon's NSLog reaches only the unified log, which a bring-up board does not read).
-static bool logToStderr() {static bool on=getenv("NMB_LOG_STDERR")!=nullptr;return on;}
+// NMB_LOG_STDERR / native_bridge_metal_set_log_stderr: also echo problem notes on stderr (stderr-log=1).
+static std::atomic<int> gLogStderrSaid{-1};
+extern "C" void native_bridge_metal_set_log_stderr(bool on) {gLogStderrSaid.store(on?1:0,std::memory_order_relaxed);}
+static bool logToStderr() {
+ const int said=gLogStderrSaid.load(std::memory_order_relaxed);
+ if(said>=0)return said!=0;
+ static const bool on=getenv("NMB_LOG_STDERR")!=nullptr;
+ return on;
+}
 // The GPU stack's log lines (log-gpu=1 on the boot line: the plugin sets SHENG_LOG_GPU): the log output, the pipeline journal. The problem notes that feed
 // the status rows (noteProblem) are kept either way. A line goes to the system log as a public string: NSLog's object arguments are
 // stored redacted on macOS 27 (every line of a refusal's text read "<private>" in the log archive).
@@ -618,9 +625,15 @@ static constexpr bool kMacOS=true;
 #else
 static constexpr bool kMacOS=false;
 #endif
-// METAL2VULKAN_YCBCR_PLANES_ONLY: the plugin sets it in macOS's WindowServer and WallpaperAerialsExtension, whose 4:2:0 surface
-// textures the runtime reads over their planes in place.
-static bool ycbcrPlanesInPlace() {static const bool on=getenv("METAL2VULKAN_YCBCR_PLANES_ONLY")!=nullptr;return on;}
+// METAL2VULKAN_YCBCR_PLANES_ONLY / native_bridge_metal_set_ycbcr_planes_only: read 4:2:0 surface textures over their planes in place.
+static std::atomic<int> gYcbcrPlanesOnlySaid{-1};
+extern "C" void native_bridge_metal_set_ycbcr_planes_only(bool on) {gYcbcrPlanesOnlySaid.store(on?1:0,std::memory_order_relaxed);}
+static bool ycbcrPlanesInPlace() {
+ const int said=gYcbcrPlanesOnlySaid.load(std::memory_order_relaxed);
+ if(said>=0)return said!=0;
+ static const bool on=getenv("METAL2VULKAN_YCBCR_PLANES_ONLY")!=nullptr;
+ return on;
+}
 static void endRenderServerAfterGpuLoss() {
  static std::atomic<bool> ending{false};
  if(!isRenderServer() || ending.exchange(true))return;
@@ -7479,11 +7492,32 @@ extern "C" bool native_bridge_metal_system_cache(const char *reader,const uint32
  gSystemCacheState=3;gSystemCacheText=nmb_last_error();
  return false;
 }
+static void applyTurnipShaderDiskCache(const char *loader,const std::string &root) {
+ if(!loader || !*loader)return;
+ static std::mutex lock;
+ static void *turnipHandle=nullptr;
+ static std::string turnipPath;
+ void *handle=nullptr;
+ {
+  std::lock_guard<std::mutex> guard(lock);
+  if(!turnipHandle || turnipPath!=loader) {
+   void *opened=dlopen(loader,RTLD_LAZY|RTLD_LOCAL);
+   if(!opened){NBLOG(@"native-metal: cannot load Turnip %s for shader cache: %s",loader,dlerror()?:"?");return;}
+   turnipHandle=opened;
+   turnipPath=loader;
+  }
+  handle=turnipHandle;
+ }
+ auto setCache=(void (*)(const char *,bool))dlsym(handle,"tu_darwin_set_shader_cache");
+ if(!setCache){NBLOG(@"native-metal: Turnip %s lacks tu_darwin_set_shader_cache",loader);return;}
+ const std::string ir3=resolveShaderDiskCacheDir(root);
+ setCache(ir3.empty()?nullptr:ir3.c_str(),ir3.empty());
+}
 extern "C" id native_bridge_metal_open(const char *loader,const char *cache,uint64_t registryID,void (*missing)(const char *,const char *)) {
  if(gDeviceObject)return gDeviceObject;
  gMissing=missing;gInFlight=[NSMutableSet set];
  nmb_set_panic_note([](const char *what){NBLOG(@"native-metal: %s",what);});
- configureShaderDiskCache(cache ? cache : "");
+ applyTurnipShaderDiskCache(loader,cache ? cache : "");
  if(cache && *cache)gCacheRoot=cache;
  const bool renderStderr=diagOn() && nativeIsRenderServer();
  if(diagOn() && !gCacheRoot.empty() && (renderStderr || (getenv("NATIVE_METAL_DUMP_CB") && !strcmp(getprogname(),"iconservicesagent")))) {

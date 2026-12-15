@@ -1,0 +1,180 @@
+SPDX-License-Identifier: MIT
+Against Mesa 6faf5977d56fb4d7b859a6047590e30b2573f811 with the patches before it in this series.
+
+turnip: pass Darwin shader disk-cache dir/disable in-process without setenv()
+
+Calling setenv() from a lazily loaded Metal plugin reallocates and frees the
+host process's environ array, causing use-after-free crashes in applications
+that snapshot char **environ before initializing Metal (e.g. Ghostty / Zig
+std.process.Environ). Export tu_darwin_set_shader_cache() from tu_knl_darwin.cc
+forwarding to a mutex-protected override in Mesa's disk_cache_os.c while keeping
+explicit user MESA_SHADER_CACHE_* / MESA_GLSL_CACHE_* env vars highest priority.
+
+diff --git a/src/freedreno/vulkan/tu_knl_darwin.cc b/src/freedreno/vulkan/tu_knl_darwin.cc
+--- a/src/freedreno/vulkan/tu_knl_darwin.cc
++++ b/src/freedreno/vulkan/tu_knl_darwin.cc
+@@ -46,6 +46,7 @@
+ static_assert(sizeof(NativeAdrenoAbiFencePage) == 24, "Native Adreno fence page layout");
+ 
+ 
++#include "util/disk_cache.h"
+ #include "util/os_time.h"
+ #include "util/u_atomic.h"
+ #include "util/rb_tree.h"
+@@ -1860,6 +1861,19 @@ tu_darwin_limits(uint64_t out[12])
+    out[10] = props->maxMemoryAllocationSize;
+ }
+ 
++/* Process-local shader disk-cache override configured by NativeAdrenoMetal before vkCreateInstance without mutating environ. */
++extern "C" __attribute__((visibility("default"))) void tu_darwin_set_shader_cache(const char *dir, bool disable);
++extern "C" __attribute__((visibility("default"))) void
++tu_darwin_set_shader_cache(const char *dir, bool disable)
++{
++#ifdef ENABLE_SHADER_CACHE
++   disk_cache_set_darwin_override(dir, disable);
++#else
++   (void)dir;
++   (void)disable;
++#endif
++}
++
+ /* A BO of 256 MiB or more on stderr, each one larger than every one before it in this process: what the per-object limit and the
+  * memory are up against (a 16384x16384 texture is 1 GiB at 4 bytes a texel). */
+ static void
+diff --git a/src/util/disk_cache.h b/src/util/disk_cache.h
+--- a/src/util/disk_cache.h
++++ b/src/util/disk_cache.h
+@@ -170,6 +170,12 @@ disk_cache_create_custom(const char *gpu_name, const char *driver_id,
+                          uint64_t driver_flags, const char *cache_dir_name,
+                          uint32_t max_size);
+ 
++void
++disk_cache_set_darwin_override(const char *dir, bool disable);
++
++bool
++disk_cache_has_darwin_dir_override(void);
++
+ /**
+  * Destroy a cache object, (freeing all associated resources).
+  */
+diff --git a/src/util/disk_cache.c b/src/util/disk_cache.c
+--- a/src/util/disk_cache.c
++++ b/src/util/disk_cache.c
+@@ -147,7 +147,8 @@ create_local_disk_cache(void *local, const char *gpu_name,
+          goto path_fail;
+    }
+ 
+-   if (!os_get_option("MESA_SHADER_CACHE_DIR") && !os_get_option("MESA_GLSL_CACHE_DIR"))
++   if (!os_get_option("MESA_SHADER_CACHE_DIR") && !os_get_option("MESA_GLSL_CACHE_DIR") &&
++       !disk_cache_has_darwin_dir_override())
+       disk_cache_touch_cache_user_marker(cache->path);
+ 
+    cache->type = cache_type;
+@@ -232,7 +233,8 @@ disk_cache_create(const char *gpu_name, const char *driver_id,
+       /* Since switching the default cache to <mesa_shader_cache_db>, remove the
+        * old cache folder if it hasn't been modified for more than 7 days.
+        */
+-      if (!os_get_option("MESA_SHADER_CACHE_DIR") && !os_get_option("MESA_GLSL_CACHE_DIR") &&
++      if (!os_get_option("MESA_SHADER_CACHE_DIR") && !os_get_option("MESA_GLSL_CACHE_DIR") &&
++          !disk_cache_has_darwin_dir_override() &&
+           disk_cache_enabled())
+          disk_cache_delete_old_cache();
+    } else if (debug_get_bool_option("MESA_DISK_CACHE_MULTI_FILE", true)) {
+diff --git a/src/util/disk_cache_os.c b/src/util/disk_cache_os.c
+--- a/src/util/disk_cache_os.c
++++ b/src/util/disk_cache_os.c
+@@ -88,6 +88,8 @@ disk_cache_get_function_identifier(void *ptr, blake3_hasher *ctx)
+ 
+ #include <dirent.h>
+ #include <errno.h>
++#include <limits.h>
++#include <pthread.h>
+ #include <pwd.h>
+ #include <stdio.h>
+ #include <string.h>
+@@ -105,6 +107,60 @@ disk_cache_get_function_identifier(void *ptr, blake3_hasher *ctx)
+ #include "util/ralloc.h"
+ #include "util/rand_xor.h"
+ 
++static pthread_mutex_t darwin_cache_override_mtx = PTHREAD_MUTEX_INITIALIZER;
++static char darwin_cache_dir_override[PATH_MAX];
++static bool darwin_cache_disable_override;
++
++void
++disk_cache_set_darwin_override(const char *dir, bool disable)
++{
++   pthread_mutex_lock(&darwin_cache_override_mtx);
++   if (dir && dir[0]) {
++      const size_t len = strlen(dir);
++      if (len < sizeof(darwin_cache_dir_override)) {
++         memcpy(darwin_cache_dir_override, dir, len + 1);
++         darwin_cache_disable_override = disable;
++      } else {
++         /* Reject paths exceeding PATH_MAX - 1 instead of truncating into an unintended directory. */
++         darwin_cache_dir_override[0] = '\0';
++         darwin_cache_disable_override = true;
++      }
++   } else {
++      darwin_cache_dir_override[0] = '\0';
++      darwin_cache_disable_override = disable;
++   }
++   pthread_mutex_unlock(&darwin_cache_override_mtx);
++}
++
++bool
++disk_cache_has_darwin_dir_override(void)
++{
++   pthread_mutex_lock(&darwin_cache_override_mtx);
++   const bool has = darwin_cache_dir_override[0] != '\0';
++   pthread_mutex_unlock(&darwin_cache_override_mtx);
++   return has;
++}
++
++static bool
++disk_cache_copy_darwin_dir_override(char out[PATH_MAX])
++{
++   pthread_mutex_lock(&darwin_cache_override_mtx);
++   const bool has = darwin_cache_dir_override[0] != '\0';
++   if (has)
++      memcpy(out, darwin_cache_dir_override, strlen(darwin_cache_dir_override) + 1);
++   pthread_mutex_unlock(&darwin_cache_override_mtx);
++   return has;
++}
++
++static bool
++disk_cache_is_darwin_disabled(void)
++{
++   pthread_mutex_lock(&darwin_cache_override_mtx);
++   const bool disabled = darwin_cache_disable_override;
++   pthread_mutex_unlock(&darwin_cache_override_mtx);
++   return disabled;
++}
++
+ /* Check if directory exists or if mkdir_if_needed param is set create a
+  * directory named 'path' if it does not already exist.
+  * This is for use by find_or_create_dir(). Use that instead.
+@@ -997,6 +1049,10 @@ disk_cache_generate_cache_dir(void *mem_ctx, const char *gpu_name,
+                  "use MESA_SHADER_CACHE_DIR instead ***\n");
+    }
+ 
++   char darwin_override_buf[PATH_MAX];
++   if (!path && disk_cache_copy_darwin_dir_override(darwin_override_buf))
++      path = darwin_override_buf;
++
+    if (path) {
+       path = concatenate_and_mkdir(mem_ctx, path, cache_dir_name, mkdir);
+       if (!path)
+@@ -1107,6 +1163,13 @@ disk_cache_enabled()
+    }
+ #endif
+ 
++   if (!os_get_option("MESA_SHADER_CACHE_DISABLE") &&
++       !os_get_option("MESA_GLSL_CACHE_DISABLE") &&
++       !os_get_option_secure("MESA_SHADER_CACHE_DIR") &&
++       !os_get_option_secure("MESA_GLSL_CACHE_DIR") &&
++       disk_cache_is_darwin_disabled())
++      return false;
++
+    if (debug_get_bool_option(envvar_name, disable_by_default) ||
+        /* MESA_GLSL_DISABLE_IO_OPT must disable the cache to get expected
+         * results because it only takes effect on a cache miss. */

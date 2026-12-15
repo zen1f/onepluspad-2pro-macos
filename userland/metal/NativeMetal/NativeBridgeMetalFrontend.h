@@ -40,6 +40,10 @@ void native_bridge_metal_trim_surface_imports(void);
 // The host says this process is the system's compositor (its render server: the one CoreAnimation display thread that waits on
 // the encode thread for every frame), before its device is opened; until it does, a process named backboardd is one.
 void native_bridge_metal_set_render_server(bool on);
+// Process-local alternatives to NMB_LOG_STDERR and METAL2VULKAN_YCBCR_PLANES_ONLY so the plugin configures the frontend
+// without calling setenv() (which reallocates/frees environ and breaks apps caching char **environ).
+void native_bridge_metal_set_log_stderr(bool on);
+void native_bridge_metal_set_ycbcr_planes_only(bool on);
 // Purgeable memory (bridge/NativeMetalPurge.rs). Discards the buffers, textures and heaps their caller declared Volatile or Empty
 // that nothing uses: cause 0 all of them (what the memory pressure handler does), cause 1 those idle for idleMs (what the age timer
 // does, with the runtime's spare block age). Returns the bytes discarded; nothing with the boot argument gpu-purge=0.

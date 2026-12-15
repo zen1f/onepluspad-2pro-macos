@@ -1,7 +1,7 @@
 SPDX-License-Identifier: MIT
 Origin: https://github.com/lenzhang/UniXNU-xiaomipad8pro 2438556c77c90c22c7b76e57eb8b40c44b35f1af tooling/metal/turnip-a830/mesa/0002-turnip-darwin-tu-debug-file.patch
 Authors: Leo Zhang, 2026-11-11
-Rebased onto Mesa 6faf5977d56fb4d7b859a6047590e30b2573f811: applies unchanged.
+Rebased onto Mesa 6faf5977d56fb4d7b859a6047590e30b2573f811; local change passes the file value directly instead of calling setenv().
 
 turnip: on Darwin, TU_DEBUG from /private/var/ngpu/debug/tu-debug when the environment has none
 
@@ -23,25 +23,28 @@ index 76e4f4a..389e1f7 100644
  
  #include "util/os_file.h"
  #include "util/os_file_notify.h"
-@@ -129,6 +132,21 @@ tu_env_deinit(void)
+@@ -129,7 +132,23 @@ tu_env_deinit(void)
  static void
  tu_env_init_once(void)
  {
+-   tu_env.start_debug = tu_env.debug = parse_debug_string(os_get_option("TU_DEBUG"), tu_debug_options);
++   const char *tu_debug = os_get_option("TU_DEBUG");
 +#if defined(__APPLE__)
 +   /* Darwin: a system daemon's environment comes from a launchd job on the read-only system volume, so without TU_DEBUG the first
 +    * line of /private/var/ngpu/debug/tu-debug (on the Data volume, beside the Metal plugin's other debug switches) stands in for it. */
-+   if (!getenv("TU_DEBUG")) {
++   char tu_debug_buf[128] = {};
++   if (!tu_debug) {
 +      if (FILE *file = fopen("/private/var/ngpu/debug/tu-debug", "r")) {
-+         char line[128] = {};
-+         if (fgets(line, sizeof(line), file)) {
-+            line[strcspn(line, "\r\n")] = 0;
-+            if (line[0])
-+               setenv("TU_DEBUG", line, 0);
++         if (fgets(tu_debug_buf, sizeof(tu_debug_buf), file)) {
++            tu_debug_buf[strcspn(tu_debug_buf, "\r\n")] = 0;
++            if (tu_debug_buf[0])
++               tu_debug = tu_debug_buf;
 +         }
 +         fclose(file);
 +      }
 +   }
 +#endif
-    tu_env.start_debug = tu_env.debug = parse_debug_string(os_get_option("TU_DEBUG"), tu_debug_options);
++   tu_env.start_debug = tu_env.debug = parse_debug_string(tu_debug, tu_debug_options);
  
     if (TU_DEBUG(STARTUP))
+       mesa_logi("TU_DEBUG=0x%" PRIx64, tu_env.debug.load());

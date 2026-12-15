@@ -1,7 +1,7 @@
 SPDX-License-Identifier: MIT
 Origin: https://github.com/lenzhang/UniXNU-xiaomipad8pro 2438556c77c90c22c7b76e57eb8b40c44b35f1af tooling/metal/turnip-a830/mesa/0005-turnip-darwin-tu-debug-boot-arg.patch
 Authors: Leo Zhang, 2026-11-11
-Rebased onto Mesa 6faf5977d56fb4d7b859a6047590e30b2573f811: applies unchanged.
+Rebased onto Mesa 6faf5977d56fb4d7b859a6047590e30b2573f811; local change passes the resolved value directly instead of calling setenv().
 
 turnip: darwin, TU_DEBUG from the boot argument piano-tu-debug before the Data seed's file
 
@@ -25,16 +25,18 @@ index 389e1f7..e217520 100644
  
  #include "util/os_file.h"
  #include "util/os_file_notify.h"
-@@ -136,15 +139,44 @@ tu_env_init_once(void)
-    /* Darwin: a system daemon's environment comes from a launchd job on the read-only system volume, so without TU_DEBUG the first
+@@ -138,14 +141,42 @@ tu_env_init_once(void)
      * line of /private/var/ngpu/debug/tu-debug (on the Data volume, beside the Metal plugin's other debug switches) stands in for it. */
-    if (!getenv("TU_DEBUG")) {
+    char tu_debug_buf[128] = {};
+    if (!tu_debug) {
 -      if (FILE *file = fopen("/private/var/ngpu/debug/tu-debug", "r")) {
--         char line[128] = {};
--         if (fgets(line, sizeof(line), file)) {
--            line[strcspn(line, "\r\n")] = 0;
--            if (line[0])
--               setenv("TU_DEBUG", line, 0);
+-         if (fgets(tu_debug_buf, sizeof(tu_debug_buf), file)) {
+-            tu_debug_buf[strcspn(tu_debug_buf, "\r\n")] = 0;
+-            if (tu_debug_buf[0])
+-               tu_debug = tu_debug_buf;
+-         }
+-         fclose(file);
+-      }
 +      /* piano-tu-debug=<flags> on the kernel's boot line (kern.bootargs) wins over the file, so an A/B of TU_DEBUG (sysmem against
 +       * GMEM rendering) is two boot lines over one Data seed; piano-tu-debug=none means no TU_DEBUG at all, the file unread. */
 +      const char *source = "the default";
@@ -46,34 +48,31 @@ index 389e1f7..e217520 100644
 +         for (char *at = args; (at = strstr(at, key)); at += sizeof(key) - 1) {
 +            if (at != args && at[-1] != ' ')
 +               continue;
-+            char value[128] = {};
 +            const size_t n = strcspn(at + sizeof(key) - 1, " ");
-+            memcpy(value, at + sizeof(key) - 1, n < sizeof(value) - 1 ? n : sizeof(value) - 1);
++            memcpy(tu_debug_buf, at + sizeof(key) - 1, n < sizeof(tu_debug_buf) - 1 ? n : sizeof(tu_debug_buf) - 1);
 +            from_boot = true;
 +            source = "boot argument piano-tu-debug";
-+            if (value[0] && strcmp(value, "none"))
-+               setenv("TU_DEBUG", value, 0);
++            if (tu_debug_buf[0] && strcmp(tu_debug_buf, "none"))
++               tu_debug = tu_debug_buf;
 +            break;
 +         }
 +      }
 +      if (!from_boot) {
 +         if (FILE *file = fopen("/private/var/ngpu/debug/tu-debug", "r")) {
-+            char line[128] = {};
-+            if (fgets(line, sizeof(line), file)) {
-+               line[strcspn(line, "\r\n")] = 0;
-+               if (line[0]) {
-+                  setenv("TU_DEBUG", line, 0);
++            if (fgets(tu_debug_buf, sizeof(tu_debug_buf), file)) {
++               tu_debug_buf[strcspn(tu_debug_buf, "\r\n")] = 0;
++               if (tu_debug_buf[0]) {
++                  tu_debug = tu_debug_buf;
 +                  source = "/private/var/ngpu/debug/tu-debug";
 +               }
 +            }
 +            fclose(file);
-          }
--         fclose(file);
-       }
++         }
++      }
 +      /* The compositor says once which mode it renders in: the A/B's evidence on the console (stderr-log=1). */
 +      if (!strcmp(getprogname(), "WindowServer"))
-+         mesa_logi("TU_DEBUG=%s from %s%s", getenv("TU_DEBUG") ? getenv("TU_DEBUG") : "", source,
-+                   getenv("TU_DEBUG") ? "" : " (none: Turnip picks GMEM or sysmem per render pass)");
++         mesa_logi("TU_DEBUG=%s from %s%s", tu_debug ? tu_debug : "", source,
++                   tu_debug ? "" : " (none: Turnip picks GMEM or sysmem per render pass)");
     }
  #endif
-    tu_env.start_debug = tu_env.debug = parse_debug_string(os_get_option("TU_DEBUG"), tu_debug_options);
+    tu_env.start_debug = tu_env.debug = parse_debug_string(tu_debug, tu_debug_options);
